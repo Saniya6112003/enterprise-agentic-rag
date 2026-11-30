@@ -40,6 +40,11 @@ def _init():
     if _active_model is not None:
         return
 
+    if settings.EMBEDDING_PROVIDER == "local":
+        _active_model = _load_fallback()
+        _model_type = "fallback"
+        return
+
     gemini = _probe_gemini()
     if gemini:
         _active_model = gemini
@@ -61,24 +66,27 @@ def get_embedding_dim() -> int:
 
 def _embed_batch(batch: list[str]) -> list[list[float]]:
     if _model_type == "gemini":
-        # Exponential backoff: 1 s → 2 s → 4 s → 8 s (4 attempts total)
-        for attempt in range(4):
+        # Exponential backoff: 2 s → 4 s → … → 60 s cap (7 attempts total), so a
+        # bulk ingestion run rides out per-minute quota windows instead of
+        # dropping the whole file on the first burst of 429s.
+        attempts = 7
+        for attempt in range(attempts):
             try:
                 return _active_model.embed_documents(batch)
             except Exception as e:
                 err = str(e).lower()
                 is_rate_limit = any(x in err for x in ("429", "rate", "quota", "resource_exhausted"))
-                if is_rate_limit and attempt < 3:
-                    wait = 2 ** attempt
+                if is_rate_limit and attempt < attempts - 1:
+                    wait = min(2 ** (attempt + 1), 60)
                     logfire.warning(
                         f"Gemini rate limit hit — retrying in {wait}s "
-                        f"(attempt {attempt + 1}/4)."
+                        f"(attempt {attempt + 1}/{attempts})."
                     )
                     time.sleep(wait)
                 else:
                     logfire.error(f"Gemini embedding failed: {e}")
                     raise
-        raise RuntimeError("Gemini rate limit persisted after 4 attempts.")
+        raise RuntimeError(f"Gemini rate limit persisted after {attempts} attempts.")
     else:
         return _active_model.encode(batch, show_progress_bar=False).tolist()
 

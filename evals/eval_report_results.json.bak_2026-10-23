@@ -1,0 +1,159 @@
+{
+  "phase1_generated_at": "2026-10-22T15:26:42",
+  "samples_with_retrieved_context": 15,
+  "tool_correctness": 1.0,
+  "metrics": {
+    "context_precision": {
+      "mean": 0.727,
+      "judge_model": "qwen/qwen3.8-27b",
+      "judge_reasoning_effort": "none",
+      "scored_at": "2026-10-22T15:42:55",
+      "per_sample": [
+        {
+          "question": "How do you start Redis for a Kubernetes work queue?",
+          "context_precision": 0.7
+        },
+        {
+          "question": "What does the parallelism field do in the Kubernetes job-wq-2 man",
+          "context_precision": 0.0
+        },
+        {
+          "question": "How do you fill the Redis work queue with tasks using the CLI?",
+          "context_precision": 1.0
+        },
+        {
+          "question": "What is the difference between HPA and VPA in Kubernetes?",
+          "context_precision": 0.417
+        },
+        {
+          "question": "How do you install the Metrics Server for Kubernetes pod autoscal",
+          "context_precision": 0.5
+        },
+        {
+          "question": "Which kubectl commands confirm that the Metrics Server is collect",
+          "context_precision": 1.0
+        },
+        {
+          "question": "What Databricks CLI command retrieves the details of a specific j",
+          "context_precision": 1.0
+        },
+        {
+          "question": "When should you use the Databricks REST API instead of the CLI or",
+          "context_precision": 0.75
+        },
+        {
+          "question": "What are the three main developer tools for managing Databricks j",
+          "context_precision": 0.756
+        },
+        {
+          "question": "What are the valid restart policy values for a Kubernetes Job pod",
+          "context_precision": 1.0
+        },
+        {
+          "question": "What are the completions and parallelism fields in a Kubernetes J",
+          "context_precision": 0.639
+        },
+        {
+          "question": "Which Kubernetes API group does a Job resource belong to?",
+          "context_precision": 0.806
+        },
+        {
+          "question": "How do you start a local Kubernetes cluster using Minikube?",
+          "context_precision": 1.0
+        },
+        {
+          "question": "What kubectl command checks the status of a running Kubernetes Jo",
+          "context_precision": 0.5
+        },
+        {
+          "question": "How do you verify that the core Kubernetes components are running",
+          "context_precision": 0.833
+        }
+      ]
+    },
+    "context_recall": {
+      "mean": 0.956,
+      "judge_model": "qwen/qwen3.8-27b",
+      "judge_reasoning_effort": "none",
+      "scored_at": "2026-10-22T15:54:18",
+      "per_sample": [
+        {
+          "question": "How do you start Redis for a Kubernetes work queue?",
+          "context_recall": 1.0
+        },
+        {
+          "question": "What does the parallelism field do in the Kubernetes job-wq-2 man",
+          "context_recall": 0.667
+        },
+        {
+          "question": "How do you fill the Redis work queue with tasks using the CLI?",
+          "context_recall": 1.0
+        },
+        {
+          "question": "What is the difference between HPA and VPA in Kubernetes?",
+          "context_recall": 1.0
+        },
+        {
+          "question": "How do you install the Metrics Server for Kubernetes pod autoscal",
+          "context_recall": 1.0
+        },
+        {
+          "question": "Which kubectl commands confirm that the Metrics Server is collect",
+          "context_recall": 1.0
+        },
+        {
+          "question": "What Databricks CLI command retrieves the details of a specific j",
+          "context_recall": 1.0
+        },
+        {
+          "question": "When should you use the Databricks REST API instead of the CLI or",
+          "context_recall": 1.0
+        },
+        {
+          "question": "What are the three main developer tools for managing Databricks j",
+          "context_recall": 1.0
+        },
+        {
+          "question": "What are the valid restart policy values for a Kubernetes Job pod",
+          "context_recall": 1.0
+        },
+        {
+          "question": "What are the completions and parallelism fields in a Kubernetes J",
+          "context_recall": 1.0
+        },
+        {
+          "question": "Which Kubernetes API group does a Job resource belong to?",
+          "context_recall": 1.0
+        },
+        {
+          "question": "How do you start a local Kubernetes cluster using Minikube?",
+          "context_recall": 1.0
+        },
+        {
+          "question": "What kubectl command checks the status of a running Kubernetes Jo",
+          "context_recall": 1.0
+        },
+        {
+          "question": "How do you verify that the core Kubernetes components are running",
+          "context_recall": 0.667
+        }
+      ]
+    },
+    "faithfulness": {
+      "mean": 0.882,
+      "judge_model": "openai/gpt-oss-20b",
+      "judge_reasoning_effort": "low",
+      "scored_at": "2026-10-22T15:20:00",
+      "note": "Same Phase 1 answers; mean taken from eval_report_run_gptoss20b_partial.log \u2014 the run hit the gpt-oss-20b daily token cap at Context Precision before per-sample scores were saved.",
+      "per_sample": []
+    },
+    "answer_relevancy": {
+      "mean": 0.899,
+      "judge_model": "openai/gpt-oss-20b",
+      "judge_reasoning_effort": "low",
+      "scored_at": "2026-10-22T15:20:00",
+      "note": "Same Phase 1 answers; mean taken from eval_report_run_gptoss20b_partial.log \u2014 the run hit the gpt-oss-20b daily token cap at Context Precision before per-sample scores were saved.",
+      "per_sample": []
+    }
+  }
+}

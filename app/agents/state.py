@@ -8,6 +8,7 @@ class AgentState(TypedDict):
     messages: Annotated[List[dict], operator.add]
     current_query: str
     documents: List[str]
+    sources_meta: List[dict]   # per-chunk source file + true/noisy label, aligned with documents
     plan: List[str]
     status: str
     final_answer: str

@@ -89,7 +89,7 @@ if prompt := st.chat_input("Ask about your documentation..."):
                         base_url = os.getenv("BACKEND_URL", "http://localhost:8000")
                         url = f"{base_url}/query"
                         payload = {"q": prompt, "thread_id": st.session_state.session_id}
-                        response = requests.post(url, json=payload, timeout=60)
+                        response = requests.post(url, json=payload, timeout=180)
                         data = response.json()
                     
                     # Show Reasoning Steps from Backend
@@ -101,12 +101,18 @@ if prompt := st.chat_input("Ask about your documentation..."):
                     
                     # --- SHOW SOURCES (NESTED EXPANDABLES) ---
                     sources = data.get("sources", [])
+                    sources_meta = data.get("sources_meta", [])
                     if sources:
                         with st.expander("📄 View Retrieved Context (Sources)"):
                             for i, source in enumerate(sources):
-                                # Create a preview title for each chunk
-                                preview = source[:100].replace("\n", " ") + "..."
-                                with st.expander(f"Chunk {i+1}: {preview}"):
+                                meta = sources_meta[i] if i < len(sources_meta) else {}
+                                label = "🟢 TRUE" if meta.get("source_type") == "true" else "🔴 NOISY"
+                                title = (
+                                    f"Chunk {i+1} · {label} · {meta.get('source', 'unknown')} "
+                                    f"· rerank {meta.get('rerank_score', 0):.3f}"
+                                    if meta else f"Chunk {i+1}: " + source[:100].replace("\n", " ") + "..."
+                                )
+                                with st.expander(title):
                                     st.info(source)
                 except Exception as e:
                     logfire.error(f"❌ UI-Backend Connection Failed: {e}")

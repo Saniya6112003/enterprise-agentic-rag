@@ -1,15 +1,29 @@
 """
-Phase 2 — RAGAS + Tool Correctness metrics.
+Phase 2 — RAGAS metrics.
 Uses JUDGE_GROQ key so production GROQ_API_KEY is never exhausted by eval runs.
 All LLM-based metrics run in batches of 5 with 30s cooldowns between sub-batches
 and 60s cooldowns between experiments — calibrated for Groq's 6,000 TPM on_demand tier.
-Contexts are truncated to 300 chars (2 chunks max) so no single request exceeds the limit.
+Contexts are passed in full (5 chunks x <=1,500 chars), the same context the Responder used.
 """
 
 
 import os
+import sys
+import types
 import asyncio
 import logfire
+
+# ragas==0.4.3 unconditionally imports langchain_community.chat_models.vertexai,
+# a submodule langchain-community has since removed. Alias it to the standalone
+# langchain-google-vertexai class so the import resolves on a fresh install
+# (it is never used — the judge LLM is Groq).
+try:
+    import langchain_community.chat_models.vertexai  # noqa: F401
+except ModuleNotFoundError:
+    from langchain_google_vertexai import ChatVertexAI
+    _shim = types.ModuleType("langchain_community.chat_models.vertexai")
+    _shim.ChatVertexAI = ChatVertexAI
+    sys.modules["langchain_community.chat_models.vertexai"] = _shim
 import pandas as pd
 from openai import AsyncOpenAI
 
@@ -26,19 +40,32 @@ from ragas.metrics.collections import (
 )
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-JUDGE_MODEL = "llama-3.1-8b-instant"
+JUDGE_MODEL = os.getenv("JUDGE_MODEL", "openai/gpt-oss-20b")  # Groq retired llama-3.1-8b-instant
+# "low" for gpt-oss judges; "none" disables thinking on qwen3 judges, which cuts
+# token use ~10x and keeps a full run inside Groq's free-tier daily token cap.
+JUDGE_REASONING_EFFORT = os.getenv("JUDGE_REASONING_EFFORT", "low")
+# 8192 leaves room for gpt-oss hidden reasoning; qwen3 on Groq's free tier caps output
+# at 1,000 tokens/minute and rejects larger requests, so set JUDGE_MAX_TOKENS=1000 there.
+JUDGE_MAX_TOKENS = int(os.getenv("JUDGE_MAX_TOKENS", "8192"))
 COOLDOWN_STANDARD = 62
 COOLDOWN_MINI = 40       # between individual samples — lets sliding TPM window recover (~2,800 tok/sample)
 GENERAL_BATCH_SIZE = 1  # one sample at a time: abatch_score fires calls concurrently per sample,
                          # so batch>1 stacks multiple samples' async calls inside the same second
-CONTEXT_TRUNCATE = 300  # chars per context chunk — reduces single request from ~7,700 to ~400 tokens
-CONTEXT_LIMIT = 2       # number of context chunks passed to RAGAS per sample
+# The judge sees every chunk the Responder saw (5 x <=1,500 chars). The earlier
+# 300-char / 2-chunk cut (sized for llama-3.1-8b's 6,000 TPM) dropped the evidence
+# an answer was grounded in, so Faithfulness/Context metrics measured the
+# truncation rather than the pipeline. gpt-oss-20b allows 8,000 TPM.
+CONTEXT_TRUNCATE = 1500  # chars per context chunk (= the chunker's max size)
+CONTEXT_LIMIT = 5        # number of context chunks passed to RAGAS per sample
 
 
 def _build_judge():
     api_key = os.getenv("JUDGE_GROQ") or os.getenv("GROQ_API_KEY")
     client = AsyncOpenAI(api_key=api_key, base_url=GROQ_BASE_URL)
-    llm = llm_factory(JUDGE_MODEL, provider="openai", client=client)
+    # gpt-oss judges are reasoning models: hidden reasoning tokens count against
+    # max_tokens, and ragas' 1024 default ran out before the JSON verdict was written.
+    llm = llm_factory(JUDGE_MODEL, provider="openai", client=client,
+                      max_tokens=JUDGE_MAX_TOKENS, reasoning_effort=JUDGE_REASONING_EFFORT)
     embeddings = HuggingFaceEmbeddings(
         model="sentence-transformers/all-MiniLM-L6-v2",
         use_api=False,
@@ -68,8 +95,13 @@ def _prep_samples(golden_dataset: dict) -> list:
         response = s.get("actual_response", "").strip()
         if not response:
             continue
-        raw_contexts = s.get("actual_contexts") or s.get("relevant_contexts") or []
+        # Score only what the pipeline actually retrieved. Never substitute the
+        # golden relevant_contexts here — that grades the answer key against itself
+        # and pins Context Precision at 1.0 regardless of real retrieval quality.
+        raw_contexts = [c.removeprefix("CONTENT: ") for c in (s.get("actual_contexts") or [])]
         contexts = [c[:CONTEXT_TRUNCATE] for c in raw_contexts[:CONTEXT_LIMIT]]
+        if not contexts:
+            contexts = ["(no context was retrieved)"]
         valid.append({**s, "actual_contexts": contexts})
     return valid
 
@@ -95,10 +127,37 @@ async def _batched_score(metric, inputs: list, samples: list, status_cb=None, la
         all_scores.extend(scores)
     return all_scores
 
-async def run_all_metrics(golden_dataset: dict, status_cb=None) -> dict:
+# (key, display name, metric factory, sample -> ragas input)
+METRIC_SPECS = [
+    ("faithfulness", "Faithfulness",
+     lambda llm, emb: Faithfulness(llm=llm),
+     lambda s: {"user_input": s["question"], "response": s["actual_response"],
+                "retrieved_contexts": s["actual_contexts"]}),
+    ("answer_relevancy", "Answer Relevancy",
+     lambda llm, emb: AnswerRelevancy(llm=llm, embeddings=emb),
+     lambda s: {"user_input": s["question"], "response": s["actual_response"]}),
+    ("context_precision", "Context Precision",
+     lambda llm, emb: ContextPrecision(llm=llm),
+     lambda s: {"user_input": s["question"], "reference": s["reference"],
+                "retrieved_contexts": s["actual_contexts"]}),
+    ("context_recall", "Context Recall",
+     lambda llm, emb: ContextRecall(llm=llm),
+     lambda s: {"user_input": s["question"], "reference": s["reference"],
+                "retrieved_contexts": s["actual_contexts"]}),
+    ("answer_correctness", "Answer Correctness",
+     lambda llm, emb: AnswerCorrectness(llm=llm, embeddings=emb),
+     lambda s: {"user_input": s["question"], "response": s["actual_response"],
+                "reference": s["reference"]}),
+]
+
+
+async def run_all_metrics(golden_dataset: dict, status_cb=None, only=None, on_metric_done=None) -> dict:
     """
-    Runs all 6 experiments. Returns dict keyed by metric name → DataFrame.
+    Runs the RAGAS experiments. Returns dict keyed by metric name → DataFrame.
     status_cb(message: str) is called for live UI updates.
+    only: optional list of metric keys to run (default: all five).
+    on_metric_done(key, df): called after each metric so callers can persist
+    results incrementally — a daily-quota stop mid-run then loses nothing finished.
     """
     judge_llm, ragas_embeddings = _build_judge()
     samples = _prep_samples(golden_dataset)
@@ -106,123 +165,30 @@ async def run_all_metrics(golden_dataset: dict, status_cb=None) -> dict:
     if not samples:
         raise ValueError("No samples with actual_response found. Run Phase 1 first.")
 
+    specs = [spec for spec in METRIC_SPECS if not only or spec[0] in only]
     results = {}
 
     with logfire.span("🧪 Eval Phase 2 — All Metrics", total_samples=len(samples)):
-
-        # ── Exp 1: Faithfulness ───────────────────────────────────────────────
-        if status_cb:
-            status_cb(f"🧪 Exp 1/6 — Faithfulness ({len(samples)} samples)...")
-        with logfire.span("🧪 Exp 1 — Faithfulness"):
-            inputs = [
-                {
-                    "user_input": s["question"],
-                    "response": s["actual_response"],
-                    "retrieved_contexts": s["actual_contexts"],
-                }
-                for s in samples
-            ]
-            scores = await _batched_score(Faithfulness(llm=judge_llm), inputs, samples, status_cb, "Faithfulness")
-            df = _score_df("faithfulness", samples, scores)
-            results["faithfulness"] = df
-            logfire.info("🧪 Faithfulness done", avg=round(df["faithfulness"].mean(), 3))
-
-        await _cooldown(COOLDOWN_STANDARD, "Faithfulness", status_cb)
-
-        # ── Exp 2: Answer Relevancy ───────────────────────────────────────────
-        if status_cb:
-            status_cb(f"🧪 Exp 2/6 — Answer Relevancy ({len(samples)} samples)...")
-        with logfire.span("🧪 Exp 2 — Answer Relevancy"):
-            inputs = [
-                {"user_input": s["question"], "response": s["actual_response"]}
-                for s in samples
-            ]
-            scores = await _batched_score(
-                AnswerRelevancy(llm=judge_llm, embeddings=ragas_embeddings),
-                inputs, samples, status_cb, "Answer Relevancy"
-            )
-            df = _score_df("answer_relevancy", samples, scores)
-            results["answer_relevancy"] = df
-            logfire.info("🧪 Answer Relevancy done", avg=round(df["answer_relevancy"].mean(), 3))
-
-        await _cooldown(COOLDOWN_STANDARD, "Answer Relevancy", status_cb)
-
-        # ── Exp 3: Context Precision ──────────────────────────────────────────
-        if status_cb:
-            status_cb(f"🧪 Exp 3/6 — Context Precision ({len(samples)} samples)...")
-        with logfire.span("🧪 Exp 3 — Context Precision"):
-            inputs = [
-                {
-                    "user_input": s["question"],
-                    "reference": s["reference"],
-                    "retrieved_contexts": s["actual_contexts"],
-                }
-                for s in samples
-            ]
-            scores = await _batched_score(ContextPrecision(llm=judge_llm), inputs, samples, status_cb, "Context Precision")
-            df = _score_df("context_precision", samples, scores)
-            results["context_precision"] = df
-            logfire.info("🧪 Context Precision done", avg=round(df["context_precision"].mean(), 3))
-
-        await _cooldown(COOLDOWN_STANDARD, "Context Precision", status_cb)
-
-        # ── Exp 4: Context Recall ─────────────────────────────────────────────
-        if status_cb:
-            status_cb(f"🧪 Exp 4/6 — Context Recall ({len(samples)} samples)...")
-        with logfire.span("🧪 Exp 4 — Context Recall"):
-            inputs = [
-                {
-                    "user_input": s["question"],
-                    "reference": s["reference"],
-                    "retrieved_contexts": s["actual_contexts"],
-                }
-                for s in samples
-            ]
-            scores = await _batched_score(ContextRecall(llm=judge_llm), inputs, samples, status_cb, "Context Recall")
-            df = _score_df("context_recall", samples, scores)
-            results["context_recall"] = df
-            logfire.info("🧪 Context Recall done", avg=round(df["context_recall"].mean(), 3))
-
-        await _cooldown(COOLDOWN_STANDARD, "Context Recall", status_cb)
-
-        # ── Exp 5: Answer Correctness (split into batches) ────────────────────
-        if status_cb:
-            status_cb(f"🧪 Exp 5/6 — Answer Correctness batch 1/2...")
-        with logfire.span("🧪 Exp 5 — Answer Correctness"):
-            inputs = [
-                {
-                    "user_input": s["question"],
-                    "response": s["actual_response"],
-                    "reference": s["reference"],
-                }
-                for s in samples
-            ]
-            all_scores = await _batched_score(
-                AnswerCorrectness(llm=judge_llm, embeddings=ragas_embeddings),
-                inputs, samples, status_cb, "Answer Correctness"
-            )
-            df = _score_df("answer_correctness", samples, all_scores)
-            results["answer_correctness"] = df
-            logfire.info("🧪 Answer Correctness done", avg=round(df["answer_correctness"].mean(), 3))
-
-        await _cooldown(COOLDOWN_STANDARD, "Answer Correctness", status_cb)
-
-        # ── Exp 6: Tool Correctness (no LLM — Jaccard) ───────────────────────
-        if status_cb:
-            status_cb("⚡ Exp 6/6 — Tool Correctness (zero LLM calls)...")
-        with logfire.span("🧪 Exp 6 — Tool Correctness"):
-            tool_rows = []
-            for s in samples:
-                called = set(s.get("actual_tools_called") or [])
-                expected = set(s.get("expected_tools") or [])
-                union = len(called | expected)
-                score = len(called & expected) / union if union > 0 else 0.0
-                tool_rows.append({"question": s["question"][:65], "tool_correctness": round(score, 3)})
-            df = pd.DataFrame(tool_rows)
-            results["tool_correctness"] = df
-            logfire.info("🧪 Tool Correctness done", avg=round(df["tool_correctness"].mean(), 3))
+        for n, (key, label, make_metric, to_input) in enumerate(specs, 1):
+            if n > 1:
+                await _cooldown(COOLDOWN_STANDARD, specs[n - 2][1], status_cb)
+            if status_cb:
+                status_cb(f"🧪 Exp {n}/{len(specs)} — {label} ({len(samples)} samples)...")
+            with logfire.span(f"🧪 Exp {n} — {label}"):
+                scores = await _batched_score(
+                    make_metric(judge_llm, ragas_embeddings),
+                    [to_input(s) for s in samples], samples, status_cb, label,
+                )
+                df = _score_df(key, samples, scores)
+                results[key] = df
+                mean_val = round(df[key].mean(), 3)
+                logfire.info(f"🧪 {label} done", avg=mean_val)
+                if status_cb:
+                    status_cb(f"✅ RESULT {label} mean={mean_val}")
+                if on_metric_done:
+                    on_metric_done(key, df)
 
         if status_cb:
-            status_cb("✅ All 6 experiments complete!")
+            status_cb(f"✅ All {len(specs)} experiments complete!")
 
     return results

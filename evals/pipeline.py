@@ -1,21 +1,22 @@
 """
 Phase 1 — Live Pipeline.
 Calls the running FastAPI /query endpoint for each golden sample.
-Captures: actual_response (truncated to 300 chars), actual_contexts (from sources),
+Captures: actual_response (truncated to 2000 chars), actual_contexts (from sources),
 and actual_tools_called (detected from thought_process).
 """
 
 
 import time
 import copy
+import uuid
 import json
 import os
 import requests
 import logfire
 
 API_URL = "http://localhost:8000/query"
-RESPONSE_TRUNCATE = 300
-DELAY_BETWEEN_CALLS = 10   # seconds — stays within Groq RPM on the main key
+RESPONSE_TRUNCATE = 2000
+DELAY_BETWEEN_CALLS = 20   # seconds — stays within Groq TPM on the main key (3 LLM calls per query)
 REQUEST_TIMEOUT = 120      # seconds — guardrails + LangGraph + Groq can take >60s
 
 
@@ -45,6 +46,10 @@ def run_pipeline(golden_dataset: dict, progress_callback=None) -> dict:
     progress_callback(i, total, question, stage, response="") is called per step.
     """
     dataset = copy.deepcopy(golden_dataset)
+    # Fresh thread ids per run: the server's MemorySaver outlives a single eval run,
+    # so reusing ids lets the Planner answer a repeated question from memory and
+    # skip retrieval entirely, which silently invalidates every retrieval metric.
+    run_id = uuid.uuid4().hex[:8]
     samples = dataset["rag_samples"]
     n = len(samples)
 
@@ -63,7 +68,7 @@ def run_pipeline(golden_dataset: dict, progress_callback=None) -> dict:
                 try:
                     resp = requests.post(
                         API_URL,
-                        json={"q": question, "thread_id": f"eval_run_{i}"},
+                        json={"q": question, "thread_id": f"eval_{run_id}_{i}"},
                         timeout=REQUEST_TIMEOUT,
                     )
                     resp.raise_for_status()
@@ -87,13 +92,13 @@ def run_pipeline(golden_dataset: dict, progress_callback=None) -> dict:
                 except requests.exceptions.ConnectionError:
                     logfire.error("❌ Cannot reach FastAPI — is the app running on :8000?")
                     sample["actual_response"] = ""
-                    sample["actual_contexts"] = sample.get("relevant_contexts", [])
+                    sample["actual_contexts"] = []
                     sample["actual_tools_called"] = ["unknown"]
 
                 except Exception as e:
                     logfire.error(f"❌ Query failed: {e}")
                     sample["actual_response"] = ""
-                    sample["actual_contexts"] = sample.get("relevant_contexts", [])
+                    sample["actual_contexts"] = []
                     sample["actual_tools_called"] = ["unknown"]
 
             if progress_callback:
@@ -106,11 +111,11 @@ def run_pipeline(golden_dataset: dict, progress_callback=None) -> dict:
 
 
 def save_results(dataset: dict, path: str) -> None:
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(dataset, f, indent=2)
-        
-        
+
+
 def load_golden_dataset() -> dict:
     golden_path = os.path.join(os.path.dirname(__file__), "golden_dataset.json")
-    with open(golden_path) as f:
+    with open(golden_path, encoding="utf-8") as f:
         return json.load(f)

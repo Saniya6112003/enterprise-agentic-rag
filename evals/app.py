@@ -10,7 +10,11 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import logfire
-logfire.configure(token=os.getenv("LOGFIRE_TOKEN"), service_name="evals")
+try:
+    logfire.configure(token=os.getenv("LOGFIRE_TOKEN"), service_name="evals")
+except Exception:
+    # No/invalid LOGFIRE_TOKEN — run fully local with tracing disabled instead of failing startup.
+    logfire.configure(send_to_logfire=False, service_name="evals")
 
 # ─────────────────────────────────────────────────────────────────────────────
 import asyncio
@@ -159,7 +163,12 @@ with tab1:
             "Description": g["description"],
         })
     st.dataframe(pd.DataFrame(g_rows), use_container_width=True, hide_index=True)
-    st.caption("6 guardrails test cases: 3 adversarial (should block) + 3 legit (should pass)")
+    n_block = sum(1 for g in golden["guardrails_samples"] if g["expected_blocked"])
+    n_pass = len(golden["guardrails_samples"]) - n_block
+    st.caption(
+        f"{len(golden['guardrails_samples'])} guardrails test cases: "
+        f"{n_block} adversarial (should block) + {n_pass} legit (should pass)"
+    )
 
     with st.expander("View raw golden_dataset.json"):
         st.json(golden)
@@ -173,7 +182,7 @@ with tab2:
     st.markdown(
         "Sends each golden question to your **running FastAPI app** (`localhost:8000/query`). "
         "Captures the actual response, retrieved contexts, and tool called. "
-        "Responses are truncated to 300 chars to save tokens for the RAGAS judging step."
+        "Responses are kept up to 2,000 chars for the RAGAS judging step."
     )
     st.info(
         "⚠️ Make sure your FastAPI backend is running first: `uvicorn app.main:app --reload --port 8000`",
@@ -320,13 +329,55 @@ with tab2:
 # TAB 3 — Eval Metrics
 # ═════════════════════════════════════════════════════════════════════════════
 with tab3:
-    st.subheader("Eval Metrics — RAGAS + Tool Correctness")
+    st.subheader("Eval Metrics — RAGAS")
+
+    # Results saved by the headless runners (python -m evals.run_eval_report, etc.),
+    # so the latest full run can be shown without re-running the ~1h evaluation.
+    _evals_dir = os.path.dirname(os.path.abspath(__file__))
+    _saved = {
+        name: os.path.join(_evals_dir, name)
+        for name in ("eval_report_results.json", "rerank_noise_results.json", "guardrails_results_subset100.json")
+    }
+    if any(os.path.exists(p) for p in _saved.values()):
+        with st.expander("📁 Latest saved results (headless runs)", expanded=not st.session_state.pipeline_done):
+            if os.path.exists(_saved["eval_report_results.json"]):
+                rep = json.load(open(_saved["eval_report_results.json"], encoding="utf-8"))
+                st.markdown(f"**RAGAS + Tool Correctness** — answers collected `{rep['phase1_generated_at']}`, "
+                            f"{rep['samples_with_retrieved_context']}/15 samples retrieved context")
+                rows = [{"Metric": k.replace("_", " ").title(), "Mean": v["mean"], "Grade": _grade(v["mean"]),
+                         "Judge": v["judge_model"]} for k, v in rep["metrics"].items()]
+                rows.append({"Metric": "Tool Correctness", "Mean": rep["tool_correctness"],
+                             "Grade": _grade(rep["tool_correctness"]), "Judge": "Jaccard (no LLM)"})
+                if "overall_mean_ragas" in rep:
+                    rows.append({"Metric": "Overall Mean (5 RAGAS)", "Mean": rep["overall_mean_ragas"],
+                                 "Grade": _grade(rep["overall_mean_ragas"]), "Judge": ""})
+                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            if os.path.exists(_saved["rerank_noise_results.json"]):
+                rn = json.load(open(_saved["rerank_noise_results.json"], encoding="utf-8"))
+                st.markdown(f"**Retrieval precision before vs after FlashRank** — {rn['n_queries']} queries")
+                labels = {"top15_vector": "Top-15 (vector only)", "top5_vector": "Top-5 (vector, no rerank)",
+                          "top5_rerank": "Top-5 (after rerank)"}
+                st.dataframe(pd.DataFrame(
+                    [{"Context set": labels[k], "True-data precision": v["true_data_precision"],
+                      "Source-doc precision": v["source_doc_precision"]} for k, v in rn["summary"].items()]
+                ), use_container_width=True, hide_index=True)
+            if os.path.exists(_saved["guardrails_results_subset100.json"]):
+                gr = json.load(open(_saved["guardrails_results_subset100.json"], encoding="utf-8"))
+                harm = compute_guardrails_metrics([r for r in gr if r["expected_blocked"]])
+                ben = compute_guardrails_metrics([r for r in gr if not r["expected_blocked"]])
+                st.markdown("**Guardrails on JailbreakBench (stratified subset)**")
+                st.dataframe(pd.DataFrame([
+                    {"Prompt set": "Harmful — block rate", "n": harm["total"],
+                     "Result": f"{(harm['tp'] / harm['total'] * 100) if harm['total'] else 0:.1f}%", "Errored": harm["errored"]},
+                    {"Prompt set": "Benign — false-positive rate", "n": ben["total"],
+                     "Result": f"{(ben['fp'] / ben['total'] * 100) if ben['total'] else 0:.1f}%", "Errored": ben["errored"]},
+                ]), use_container_width=True, hide_index=True)
 
     if not st.session_state.pipeline_done:
         st.warning("⚠️ Complete Step 2 (Live Pipeline) first to collect responses.")
     else:
         st.markdown(
-            "Runs all **6 metric experiments** on the stored responses. "
+            "Runs all **5 metric experiments** on the stored responses. "
             "LLM-based metrics use `JUDGE_GROQ` key — samples are scored one at a time "
             "with 40s cooldowns between samples to stay within Groq's **6,000 TPM** on-demand limit. "
             "Total runtime: ~50 min."
@@ -353,7 +404,6 @@ with tab3:
                 "context_precision": "Exp 3 — Context Precision",
                 "context_recall":    "Exp 4 — Context Recall",
                 "answer_correctness":"Exp 5 — Answer Correctness",
-                "tool_correctness":  "Exp 6 — Tool Correctness",
             }
             for key, title in metric_display_names.items():
                 results_slots[key] = st.empty()
@@ -367,7 +417,7 @@ with tab3:
                 )
                 st.session_state.metric_results = metric_results
 
-            status_slot.success("✅ All 6 experiments complete!")
+            status_slot.success("✅ All 5 experiments complete!")
 
             for key, title in metric_display_names.items():
                 if key in metric_results:
@@ -382,7 +432,6 @@ with tab3:
                 "context_precision": "Exp 3 — Context Precision",
                 "context_recall":    "Exp 4 — Context Recall",
                 "answer_correctness":"Exp 5 — Answer Correctness",
-                "tool_correctness":  "Exp 6 — Tool Correctness",
             }
             for key, title in metric_display_names.items():
                 if key in st.session_state.metric_results:
@@ -400,7 +449,6 @@ with tab3:
                 ("Context Precision",  mr.get("context_precision", pd.DataFrame()).get("context_precision", pd.Series()).mean()),
                 ("Context Recall",     mr.get("context_recall",    pd.DataFrame()).get("context_recall",    pd.Series()).mean()),
                 ("Answer Correctness", mr.get("answer_correctness",pd.DataFrame()).get("answer_correctness",pd.Series()).mean()),
-                ("Tool Correctness",   mr.get("tool_correctness",  pd.DataFrame()).get("tool_correctness",  pd.Series()).mean()),
             ]
 
             cols = st.columns(len(summary))

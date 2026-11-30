@@ -46,7 +46,7 @@ graph TD
 ## 🛠️ Implementation Details
 
 ### The Model
-We use the `ms-marco-MiniLM-L-6-v2` model.
+We use the `ms-marco-TinyBERT-L-2-v2` model (FlashRank's default; earlier versions of this doc said `ms-marco-MiniLM-L-6-v2`, but the code never selected that model).
 *   **Quantization**: The model is quantized into the **ONNX** format, allowing it to run lightning-fast on a standard CPU without needing a GPU.
 *   **Performance**: It typically reranks 15-20 documents in **< 100ms**.
 

@@ -5,11 +5,15 @@ from app.config import settings
 from app.services.retrieval.embedding import embed_query
 
 
+def get_qdrant_client() -> QdrantClient:
+    """Qdrant Cloud by default; embedded local store when QDRANT_LOCAL_PATH is set."""
+    if settings.QDRANT_LOCAL_PATH:
+        return QdrantClient(path=settings.QDRANT_LOCAL_PATH)
+    return QdrantClient(url=settings.QDRANT_URL, api_key=settings.QDRANT_API_KEY)
+
+
 # Initialize Qdrant Client
-client = QdrantClient(
-    url=settings.QDRANT_URL,
-    api_key=settings.QDRANT_API_KEY
-)
+client = get_qdrant_client()
 
 def search_enterprise_knowledge(query: str, limit: int = 8):
     """
@@ -32,6 +36,7 @@ def search_enterprise_knowledge(query: str, limit: int = 8):
             results.append({
                 "content": res.payload.get("text", ""),
                 "source": res.payload.get("source", "Unknown"),
+                "source_type": res.payload.get("source_type", "unknown"),
                 "score": res.score
             })
         

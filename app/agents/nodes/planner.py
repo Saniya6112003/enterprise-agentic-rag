@@ -28,17 +28,20 @@ def planner_node(state: AgentState):
     "{user_message}"
     
     Task:
-    1. If the latest message is a greeting (hi, hello) or a question that can be answered using ONLY the conversation history above (e.g., "what is my name"), respond with 'CONVERSATIONAL'.
+    1. If the latest message is a greeting (hi, hello), small talk, a statement about the user (e.g., "my name is Sam"), or a question that can be answered using ONLY the conversation history above (e.g., "what is my name"), respond with 'CONVERSATIONAL'.
     2. If it is a technical question about Kubernetes, Intel, or Networking that requires fresh documentation, output a refined search query.
     
     Output ONLY 'CONVERSATIONAL' or the search query.
     """
     
     with logfire.span("🧠 Planner Decision"):
-        decision = llm.invoke(prompt).content.strip()
+        decision = llm.invoke(prompt).content.strip().strip("\"'`.")
         logfire.info(f"Intent identified: {decision}")
-    
-    if decision == "CONVERSATIONAL":
+
+    # Tolerate trailing punctuation/quotes ("CONVERSATIONAL.") so a formatting
+    # quirk doesn't send the literal label to the vector store as a search query.
+    # An empty decision has nothing to search for, so it is handled from memory too.
+    if not decision or decision.upper().startswith("CONVERSATIONAL"):
         return {
             "current_query": "CONVERSATIONAL",
             "status": "Handling conversationally (using memory)...",

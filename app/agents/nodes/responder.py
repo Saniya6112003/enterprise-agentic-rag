@@ -1,13 +1,14 @@
 import logfire
 from app.agents.state import AgentState
-from app.gateway import portkey_client, extract_cache_status
+from app.gateway import generate
 
 
 def generate_node(state: AgentState):
     """
     Synthesizes a response using both Documentation Context AND Conversation History.
     Uses the native Portkey client (not LangChain) so we can read the
-    x-portkey-cache-status response header and surface Cache: Hit in the UI.
+    x-portkey-cache-status response header and surface Cache: Hit in the UI,
+    with a direct-Groq fallback if the gateway call fails.
     """
     query = state["current_query"]
 
@@ -44,7 +45,13 @@ def generate_node(state: AgentState):
 
         prompt = f"""
         You are a Senior Technical Architect.
-        Answer the question using the TECHNICAL CONTEXT provided.
+        Answer the question using ONLY the TECHNICAL CONTEXT provided below.
+
+        If the TECHNICAL CONTEXT does not actually contain information that
+        answers the USER QUESTION, do not answer from your own general
+        knowledge. Instead, say plainly that the indexed documentation
+        doesn't cover this topic, and do not fabricate technical details,
+        commands, or configuration steps that aren't grounded in the context.
 
         TECHNICAL CONTEXT:
         {full_context}
@@ -58,12 +65,7 @@ def generate_node(state: AgentState):
 
     with logfire.span("✍️ LLM Synthesis"):
         try:
-            response = portkey_client.chat.completions.create(
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.1
-            )
-            content = response.choices[0].message.content
-            cache_status = extract_cache_status(response)
+            content, cache_status, route = generate(prompt, temperature=0.1)
             is_cache_hit = cache_status == "HIT"
 
             if is_cache_hit:
@@ -74,6 +76,10 @@ def generate_node(state: AgentState):
                 logfire.info("✅ Response synthesised via LLM.")
                 plan_update = state["plan"]
                 status = "Response generated."
+
+            plan_update = plan_update + [
+                "Gateway: Portkey" if route == "portkey" else "Gateway: Direct Groq (Portkey unavailable)"
+            ]
 
             return {
                 "final_answer": content,

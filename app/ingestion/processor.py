@@ -4,26 +4,27 @@ import uuid
 import json
 import logfire
 
-from qdrant_client import QdrantClient
 from qdrant_client.http import models
 
 from app.config import settings
 from app.services.retrieval.embedding import embed_texts, get_embedding_dim
+from app.services.retrieval.qdrant_service import client as qdrant_client
 from app.ingestion.loaders.pdf import parse_pdf
 from app.ingestion.loaders.html import parse_html
 from app.ingestion.loaders.text import parse_text
 from app.ingestion.chunking.splitter import chunk_text
 
-logfire.configure(service_name="enterprise-ingestion-service")
+try:
+    logfire.configure(service_name="enterprise-ingestion-service")
+except Exception:
+    # No/invalid LOGFIRE_TOKEN — run fully local with tracing disabled instead of failing.
+    logfire.configure(send_to_logfire=False, service_name="enterprise-ingestion-service")
 
 # Local folder where parsed + chunked JSON metadata is saved (replaces GCS processed bucket)
 PROCESSED_DATA_DIR = "processed_data"
 
-# Initialize Qdrant Client
-qdrant_client = QdrantClient(
-    url=settings.QDRANT_URL,
-    api_key=settings.QDRANT_API_KEY,
-)
+# Shared Qdrant client (Cloud, or embedded local store if QDRANT_LOCAL_PATH is set) —
+# reused rather than re-created, since an embedded store allows one client per process.
 
 
 def save_processed_locally(data: dict, source_type: str, filename: str) -> str:

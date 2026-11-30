@@ -55,3 +55,8 @@ tenvv
 
 # Logs
 *.log
+# Embedded local Qdrant store
+qdrant_local/
+
+# Crash dumps
+*.stackdump

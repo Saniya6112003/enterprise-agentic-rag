@@ -2,6 +2,8 @@ import time
 import logfire
 from flashrank import Ranker, RerankRequest
 
+RERANK_MODEL = "ms-marco-TinyBERT-L-2-v2"
+
 # Lazy initialization - Ranker is loaded on first use to ensure logfire.configure() has run
 _ranker = None
 
@@ -9,18 +11,37 @@ _ranker = None
 def _get_ranker() -> Ranker:
     """
     Initializes the FlashRank engine lazily. 
-    FlashRank uses a local ONNX model (ms-marco-MiniLM-L-6-v2) for ultra-fast reranking.
+    FlashRank uses a local ONNX cross-encoder (ms-marco-TinyBERT-L-2-v2, FlashRank's default —
+    the model every run so far has used) for ultra-fast reranking.
     """
     global _ranker
     if _ranker is None:
         logfire.info("🧠 Initializing FlashRank Model (TinyBERT) locally...")
         try:
             # We use a specific cache directory to avoid permission issues in production
-            _ranker = Ranker(cache_dir="/tmp/flashrank")
+            _ranker = Ranker(model_name=RERANK_MODEL, cache_dir="/tmp/flashrank")
         except Exception:
-            _ranker = Ranker()
+            _ranker = Ranker(model_name=RERANK_MODEL)
     return _ranker
 
+
+
+def rerank_with_scores(query: str, documents: list[str], top_n: int = 5) -> list[tuple[int, float]]:
+    """
+    Same reranking as rerank_documents, but returns (original_index, score) pairs
+    so callers can keep per-chunk metadata (source file, true/noisy label) aligned.
+    Falls back to the original vector-search order if reranking fails.
+    """
+    if not documents:
+        return []
+    try:
+        ranker = _get_ranker()
+        passages = [{"id": i, "text": doc} for i, doc in enumerate(documents)]
+        results = ranker.rerank(RerankRequest(query=query, passages=passages))
+        return [(int(r["id"]), float(r["score"])) for r in results[:top_n]]
+    except Exception as e:
+        logfire.error(f"❌ [Reranker] Semantic Reranking Failed: {e}")
+        return [(i, 0.0) for i in range(min(top_n, len(documents)))]
 
 
 def rerank_documents(query: str, documents: list[str], top_n: int = 5) -> list[str]:

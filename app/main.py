@@ -7,12 +7,18 @@ import os
 from dotenv import load_dotenv
 
 load_dotenv()
-logfire.configure(token=os.getenv("LOGFIRE_TOKEN"))
+try:
+    logfire.configure(token=os.getenv("LOGFIRE_TOKEN"))
+except Exception:
+    # No/invalid LOGFIRE_TOKEN — run fully local with tracing disabled instead of failing startup.
+    logfire.configure(send_to_logfire=False)
 
 # Now safe to import app modules - logfire is already active
 from fastapi import FastAPI, Response
 from app.agents.graph import rag_agent
 from app.guardrails import initialize_rails, guard
+from app.guardrails.colang_rules import BOT_REFUSE_HARMFUL, BOT_REFUSE_JAILBREAK, BOT_REFUSE_OFF_TOPIC
+from app.showcase import router as showcase_router
 
 from pydantic import BaseModel
 from typing import Optional
@@ -20,6 +26,7 @@ from typing import Optional
 
 # Initialize FastAPI
 app = FastAPI(title="Enterprise Agentic RAG API")
+app.include_router(showcase_router)
 
 
 @app.on_event("startup")
@@ -29,8 +36,23 @@ def startup_event():
 class QueryRequest(BaseModel):
     q: str
     thread_id: Optional[str] = "default_user"
-    
-    
+
+
+class GuardrailsCheckRequest(BaseModel):
+    q: str
+
+
+def _guardrail_layer(rail_response: str) -> str:
+    """Which guardrail layer produced a block, for display."""
+    if rail_response == BOT_REFUSE_HARMFUL:
+        return "Semantic harm classifier"
+    if rail_response == BOT_REFUSE_JAILBREAK:
+        return "Jailbreak rail"
+    if rail_response == BOT_REFUSE_OFF_TOPIC:
+        return "Off-topic rail"
+    return "Dialog rail"
+
+
 @app.get("/")
 def home():
     return {"message": "Enterprise LangGraph RAG API is live."}
@@ -48,6 +70,17 @@ def get_graph_image():
         return {"error": f"Could not generate graph image: {e}"}
     
     
+@app.post("/guardrails-check")
+def guardrails_check(request: GuardrailsCheckRequest):
+    """
+    Guardrails-only gate, for eval runs. Skips retrieval + generation entirely
+    (unlike /query, which only skips the LangGraph when a rail fires) so
+    guardrail eval throughput isn't bottlenecked by the RAG pipeline's rate limits.
+    """
+    rail_fired, rail_response = guard(request.q)
+    return {"blocked": rail_fired, "response": rail_response}
+
+
 @app.post("/query")
 def query(request: QueryRequest):
     """
@@ -60,6 +93,7 @@ def query(request: QueryRequest):
         "messages": [{"role": "user", "content": q}],
         "current_query": q,
         "documents": [],
+        "sources_meta": [],
         "plan": ["Start"],
         "status": "Initializing Graph..."
     }
@@ -77,6 +111,7 @@ def query(request: QueryRequest):
                 "answer": rail_response,
                 "thought_process": ["Intent: Guardrails Fired", "Retrieval: Skipped"],
                 "status": "Blocked by guardrails.",
+                "guardrail_layer": _guardrail_layer(rail_response),
                 "sources": []
             }
 
@@ -89,7 +124,8 @@ def query(request: QueryRequest):
             "answer": final_output.get("final_answer"),
             "thought_process": final_output.get("plan"),
             "status": final_output.get("status"),
-            "sources": final_output.get("documents", [])
+            "sources": final_output.get("documents", []),
+            "sources_meta": final_output.get("sources_meta", [])
         }
     except Exception as e:
         logfire.error(f"❌ Backend Execution Failed: {e}")
